@@ -148,8 +148,9 @@ def main():
     prev = state.get(session)
     if prev and prev.get("uuid") == turn_uuid and prev.get("path") == log_path and prev.get("start", 0) <= len(existing):
         existing = existing[: prev["start"]]
-    elif existing and not existing.endswith(b"\n"):
-        existing += b"\n"
+    elif existing and not existing.endswith(b"\n\n"):
+        # 上一筆與新的 "---" 之間要留空行，否則 Markdown 會把上一筆最後一行當成 setext heading
+        existing += b"\n" if existing.endswith(b"\n") else b"\n\n"
 
     start = len(existing)
     with open(log_path, "wb") as f:
