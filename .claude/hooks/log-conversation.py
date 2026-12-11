@@ -9,6 +9,7 @@
 #      （type=user、非 isMeta、非 tool_result），以及它之後所有 assistant 的 text block。
 #   2. 何時開始記：使用者訊息含「Checkmate」（不分大小寫，見 TRIGGER）那一輪開始記錄；
 #      之後同一個 session 每一輪都記。貼 Jina 建檔的輪次（沒有觸發句）不會被記。
+#      關閉記錄：使用者訊息含「Stalemate!」（見 STALEMATE）→ 該 session 停止記錄（含這一輪），直到下次 Checkmate!。
 #   3. 寫進哪個「練習資料夾」(<name>/<yyyyMMdd>，<name> 底下要有 problem.md)：
 #      優先用這一輪任何 tool_use（Read / Write / Edit / Bash…）提到的練習資料夾（取最後一個），
 #      沒提到就用該 session 已啟動（armed）的資料夾。conversation.md 寫在該資料夾，每次練習各自一份。
@@ -27,7 +28,8 @@ import re
 import sys
 
 TRIGGER = re.compile(r"checkmate", re.IGNORECASE)  # 開始記錄的觸發詞，要換說法改這裡
-ATTEMPT_DIR = re.compile(r"([^/\s\"'`\\]+/\d{8})(?!\d)")  # <problem_name>/<yyyyMMdd>
+STALEMATE = re.compile(r"stalemate[!！]", re.IGNORECASE)  # 關閉記錄的觸發詞（同一則訊息有 Checkmate 時以 Checkmate 為準）
+ATTEMPT_DIR =re.compile(r"([^/\s\"'`\\]+/\d{8})(?!\d)")  # <problem_name>/<yyyyMMdd>
 SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 STATE_FILE = os.path.expanduser("~/.cache/solve-data-lemur-log-state.json")
 
@@ -126,6 +128,13 @@ def main():
 
     # 啟動：使用者訊息含 TRIGGER 才開始記錄，並把該練習資料夾標記為 armed；之後同一 session 每輪都記。
     # 建檔輪次沒有觸發句、也不是 armed 的資料夾，所以不會被記（中途貼新題的建檔輪次同理）。
+    # 關閉：使用者訊息含 STALEMATE（且不含 TRIGGER）→ 清掉 armed，這一輪也不記；之後要再 Checkmate! 才會重新開始。
+    if STALEMATE.search(user_msg) and not TRIGGER.search(user_msg):
+        if (state.get(session) or {}).get("armed"):
+            state[session]["armed"] = None
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+        return
     armed = (state.get(session) or {}).get("armed")
     tool_folder = find_folder(tool_uses, project_dir)
     if TRIGGER.search(user_msg):
