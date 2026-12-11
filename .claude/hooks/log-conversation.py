@@ -4,33 +4,34 @@
 # 功能：Claude Code 的 Stop hook（project 層級）。每一輪結束時，把「這一輪的 User 訊息 + Claude 回覆」
 #       append 到 <problem_name>/<yyyyMMdd>/conversation.md，取代 CLAUDE.md 裡要 Claude 自己寫檔的步驟。
 #
+# 開關：不再比對訊息裡的文字。記錄開或關、記到哪個資料夾，全部看狀態檔
+#       ~/.cache/solve-data-lemur-log-state.json（以 session_id 為 key），由 /checkmate、/stalemate 這兩個 skill
+#       透過 .claude/scripts/logctl.py 改寫（skill 載入時由 harness 直接執行）。欄位：
+#         armed   記錄到哪個練習資料夾（絕對路徑）；None / 不存在 = 關閉，這個 hook 什麼都不做
+#         submit  True = 這一輪是 /checkmate（提交答案），要附上 answer.sql 快照；用完由本 hook 清掉
+#         uuid / path / start / answered  本 hook 的去重資訊
+#
 # 運作方式：
 #   1. 從 stdin 取得 transcript_path，解析 JSONL，找出最後一則「真正的」使用者訊息
 #      （type=user、非 isMeta、非 tool_result），以及它之後所有 assistant 的 text block。
-#   2. 何時開始記：使用者訊息含「Checkmate」（不分大小寫，見 TRIGGER）那一輪開始記錄；
-#      之後同一個 session 每一輪都記。貼 Jina 建檔的輪次（沒有觸發句）不會被記。
-#      關閉記錄：使用者訊息含「Stalemate!」（見 STALEMATE）→ 該 session 停止記錄（含這一輪），直到下次 Checkmate!。
-#   3. 寫進哪個「練習資料夾」(<name>/<yyyyMMdd>，<name> 底下要有 problem.md)：
-#      優先用這一輪任何 tool_use（Read / Write / Edit / Bash…）提到的練習資料夾（取最後一個），
-#      沒提到就用該 session 已啟動（armed）的資料夾。conversation.md 寫在該資料夾，每次練習各自一份。
-#      若這一輪碰到的是另一個資料夾、且沒有觸發句，就不記（避免把新題建檔記進舊題）。
-#   4. 依固定格式 append：  [---\n]### User\n<訊息>\n\n### Claude\n<回覆>\n
-#      （第一筆不寫開頭的 ---，否則會被 VSCode 當成 YAML frontmatter；筆與筆之間留空行再放 ---）
+#      斜線指令（/checkmate）在 transcript 裡是 <command-name> 標籤，這裡會還原成 "/checkmate 參數"。
+#   2. 依固定格式 append：  [---\n][### User Answer\n```sql\n<answer.sql>\n```\n\n]### User\n<訊息>\n\n### Claude\n<回覆>\n
+#      "### User Answer" 只出現在 /checkmate 那一輪，內容是寫入當下的 answer.sql；空檔不寫。
+#      第一筆不寫開頭的 ---，否則會被 VSCode 當成 YAML frontmatter；筆與筆之間留空行再放 ---。
 #
 # 重複觸發：同一輪若 Stop 被觸發多次（例如其他 Stop hook 擋下後 Claude 重寫），會用「session + 使用者訊息 uuid」
-#           判斷，把上一次寫的那筆換成最新的，不會重複。狀態存在 ~/.cache，不污染專案。
+#           判斷，把上一次寫的那筆換成最新的，不會重複（答案快照也會保留）。
 # 安全：任何例外一律 exit 0，hook 壞掉不能卡住 Claude。只會動 conversation.md，不碰 problem.md / answer.sql。
-# 手動試跑：echo '{"transcript_path":"...","cwd":"..."}' | python3 log-conversation.py
+# 手動試跑：echo '{"transcript_path":"...","session_id":"..."}' | python3 log-conversation.py
 # ============================================================
 import json
 import os
 import re
 import sys
 
-TRIGGER = re.compile(r"checkmate", re.IGNORECASE)  # 開始記錄的觸發詞，要換說法改這裡
-STALEMATE = re.compile(r"stalemate[!！]", re.IGNORECASE)  # 關閉記錄的觸發詞（同一則訊息有 Checkmate 時以 Checkmate 為準）
-ATTEMPT_DIR =re.compile(r"([^/\s\"'`\\]+/\d{8})(?!\d)")  # <problem_name>/<yyyyMMdd>
 SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+COMMAND_NAME = re.compile(r"<command-name>\s*/?([^<\s]+)\s*</command-name>")
+COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
 STATE_FILE = os.path.expanduser("~/.cache/solve-data-lemur-log-state.json")
 
 
@@ -62,6 +63,10 @@ def user_text(entry):
     else:
         return None
     text = SYSTEM_REMINDER.sub("", text).strip()
+    cmd = COMMAND_NAME.search(text)
+    if cmd:  # 斜線指令：還原成使用者實際打的 "/name args"
+        args = COMMAND_ARGS.search(text)
+        text = "/" + cmd.group(1) + ((" " + args.group(1).strip()) if args and args.group(1).strip() else "")
     return text or None
 
 
@@ -72,25 +77,38 @@ def assistant_blocks(entry):
     return content if isinstance(content, list) else []
 
 
-def find_folder(tool_inputs, project_dir):
-    """在這一輪所有 tool_use 的參數中，取最後一個存在的「練習資料夾」（<題目>/<yyyyMMdd>）。
-    題目資料夾必須有 problem.md，避免誤把其他 name/8 位數字 的路徑當成練習資料夾。"""
-    for text in reversed(tool_inputs):
-        for rel in reversed(ATTEMPT_DIR.findall(text)):
-            folder = os.path.join(project_dir, rel)
-            problem_md = os.path.join(project_dir, rel.split("/")[0], "problem.md")
-            if os.path.isdir(folder) and os.path.isfile(problem_md):
-                return folder
-    return None
+def answer_block(folder):
+    """/checkmate 那一輪：把當下的 answer.sql 做成 '### User Answer' 區塊。檔案不存在或是空的就回傳空字串。
+    內容若含 ``` 就把外層 fence 拉長，避免 Markdown 被截斷。"""
+    try:
+        with open(os.path.join(folder, "answer.sql"), encoding="utf-8") as f:
+            code = f.read().strip("\n").rstrip()
+    except OSError:
+        return ""
+    if not code.strip():
+        return ""
+    fence = "```"
+    while fence in code:
+        fence += "`"
+    return "### User Answer\n{}sql\n{}\n{}\n\n".format(fence, code, fence)
 
 
 def main():
     data = json.load(sys.stdin)
-    transcript = data.get("transcript_path")
-    project_dir = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd()
-    if not transcript or not os.path.isfile(transcript):
+    session = data.get("session_id", "")
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return
+    sess = state.get(session) or {}
+    folder = sess.get("armed")
+    if not folder or not os.path.isdir(folder):  # 關閉（或從沒開過）：什麼都不記
         return
 
+    transcript = data.get("transcript_path")
+    if not transcript or not os.path.isfile(transcript):
+        return
     entries = load_entries(transcript)
     last_user = None
     for i, e in enumerate(entries):
@@ -98,20 +116,14 @@ def main():
             last_user = i
     if last_user is None:
         return
-
     user_msg = user_text(entries[last_user])
     turn_uuid = entries[last_user].get("uuid") or str(last_user)
 
-    texts, tool_uses = [], []
+    texts = []
     for e in entries[last_user + 1:]:
         for b in assistant_blocks(e):
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "text" and b.get("text", "").strip():
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
                 texts.append(b["text"].strip())
-            elif b.get("type") == "tool_use":
-                tool_uses.append(json.dumps(b.get("input") or {}, ensure_ascii=False))
-
     # transcript 可能還沒 flush 最後一段，以 stdin 的 last_assistant_message 補上
     last_msg = (data.get("last_assistant_message") or "").strip()
     if last_msg and (not texts or texts[-1] != last_msg):
@@ -119,56 +131,33 @@ def main():
     if not texts:
         return
 
-    session = data.get("session_id", "")
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            state = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        state = {}
-
-    # 啟動：使用者訊息含 TRIGGER 才開始記錄，並把該練習資料夾標記為 armed；之後同一 session 每輪都記。
-    # 建檔輪次沒有觸發句、也不是 armed 的資料夾，所以不會被記（中途貼新題的建檔輪次同理）。
-    # 關閉：使用者訊息含 STALEMATE（且不含 TRIGGER）→ 清掉 armed，這一輪也不記；之後要再 Checkmate! 才會重新開始。
-    if STALEMATE.search(user_msg) and not TRIGGER.search(user_msg):
-        if (state.get(session) or {}).get("armed"):
-            state[session]["armed"] = None
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(state, f)
-        return
-    armed = (state.get(session) or {}).get("armed")
-    tool_folder = find_folder(tool_uses, project_dir)
-    if TRIGGER.search(user_msg):
-        folder = tool_folder or armed
-    elif armed and (tool_folder is None or tool_folder == armed):
-        folder = armed
-    else:
-        folder = None
-    if not folder or not os.path.isdir(folder):
-        return
-
     log_path = os.path.join(folder, "conversation.md")
-
     existing = b""
     if os.path.exists(log_path):
         with open(log_path, "rb") as f:
             existing = f.read()
 
     # 同一輪重複觸發：把上一次寫的那筆換掉
-    prev = state.get(session)
-    if prev and prev.get("uuid") == turn_uuid and prev.get("path") == log_path and prev.get("start", 0) <= len(existing):
-        existing = existing[: prev["start"]]
+    same_turn = (sess.get("uuid") == turn_uuid and sess.get("path") == log_path
+                 and sess.get("start", 0) <= len(existing))
+    if same_turn:
+        existing = existing[: sess["start"]]
     elif existing and not existing.endswith(b"\n\n"):
         # 上一筆與新的 "---" 之間要留空行，否則 Markdown 會把上一筆最後一行當成 setext heading
         existing += b"\n" if existing.endswith(b"\n") else b"\n\n"
 
+    # /checkmate 那一輪（submit 旗標）才附上當下的 answer.sql；同一輪重複觸發時沿用上次的決定
+    answered = bool(sess.get("submit")) or (same_turn and bool(sess.get("answered")))
+    answer = answer_block(folder) if answered else ""
+
     start = len(existing)
-    # 檔案第一行不能是 "---"，否則 VSCode 等 parser 會當成 YAML frontmatter；只在「筆與筆之間」放分隔線
     sep = "---\n" if existing else ""
-    entry_text = "{}### User\n{}\n\n### Claude\n{}\n".format(sep, user_msg, "\n\n".join(texts))
+    entry_text = "{}{}### User\n{}\n\n### Claude\n{}\n".format(sep, answer, user_msg, "\n\n".join(texts))
     with open(log_path, "wb") as f:
         f.write(existing + entry_text.encode("utf-8"))
 
-    state[session] = {"uuid": turn_uuid, "path": log_path, "start": start, "armed": folder}
+    state[session] = {"uuid": turn_uuid, "path": log_path, "start": start, "armed": folder,
+                      "submit": False, "answered": answered}
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f)
