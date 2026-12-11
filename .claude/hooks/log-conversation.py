@@ -13,7 +13,8 @@
 #      優先用這一輪任何 tool_use（Read / Write / Edit / Bash…）提到的練習資料夾（取最後一個），
 #      沒提到就用該 session 已啟動（armed）的資料夾。conversation.md 寫在該資料夾，每次練習各自一份。
 #      若這一輪碰到的是另一個資料夾、且沒有觸發句，就不記（避免把新題建檔記進舊題）。
-#   4. 依固定格式 append：  ---\n### User\n<訊息>\n\n### Claude\n<回覆>\n
+#   4. 依固定格式 append：  [---\n]### User\n<訊息>\n\n### Claude\n<回覆>\n
+#      （第一筆不寫開頭的 ---，否則會被 VSCode 當成 YAML frontmatter；筆與筆之間留空行再放 ---）
 #
 # 重複觸發：同一輪若 Stop 被觸發多次（例如其他 Stop hook 擋下後 Claude 重寫），會用「session + 使用者訊息 uuid」
 #           判斷，把上一次寫的那筆換成最新的，不會重複。狀態存在 ~/.cache，不污染專案。
@@ -136,7 +137,6 @@ def main():
     if not folder or not os.path.isdir(folder):
         return
 
-    entry_text = "---\n### User\n{}\n\n### Claude\n{}\n".format(user_msg, "\n\n".join(texts))
     log_path = os.path.join(folder, "conversation.md")
 
     existing = b""
@@ -153,6 +153,9 @@ def main():
         existing += b"\n" if existing.endswith(b"\n") else b"\n\n"
 
     start = len(existing)
+    # 檔案第一行不能是 "---"，否則 VSCode 等 parser 會當成 YAML frontmatter；只在「筆與筆之間」放分隔線
+    sep = "---\n" if existing else ""
+    entry_text = "{}### User\n{}\n\n### Claude\n{}\n".format(sep, user_msg, "\n\n".join(texts))
     with open(log_path, "wb") as f:
         f.write(existing + entry_text.encode("utf-8"))
 
